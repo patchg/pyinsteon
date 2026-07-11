@@ -15,6 +15,20 @@ from ..aldb.no_aldb import NoALDB
 from ..config import ON_LEVEL, RAMP_RATE
 from ..config.radio_button import button_masks, off_mask_name, on_mask_name
 from ..constants import DeviceCategory, ResponseStatus
+from ..protocol.messages.outbound import DEVICE_MANAGER_CONTEXT
+
+
+def _devices():
+    """Return the DeviceManager for the active modem context.
+
+    Falls back to this module's ``devices`` binding so single-modem use and
+    tests that patch ``devices`` keep working. Multi-modem callers wrap scene
+    operations in ``InsteonStack.modem_context()``.
+    """
+    ctx_mgr = DEVICE_MANAGER_CONTEXT.get()
+    if ctx_mgr is not None:
+        return ctx_mgr
+    return devices
 
 SCENE_CONTROLLERS_FILE = "insteon_scene_controllers.json"
 # Lighting devices whose buttons respond to scenes (loads or keypad indicators).
@@ -140,7 +154,7 @@ def scene_numbers():
 
 
 def _device(address):
-    device = devices[address]
+    device = _devices()[address]
     if device is None:
         raise SceneControllerError(f"Insteon device {address} was not found")
     return device
@@ -149,7 +163,7 @@ def _device(address):
 def _key(record):
     output = None
     if not record["controller"]:
-        device = devices[record["address"]]
+        device = _devices()[record["address"]]
         output = record["data3"]
         if device is not None:
             output = _responder_output(device, output)
@@ -225,7 +239,7 @@ def _scene_links(links, controllers):
 
 def _records(scene_num, links, controllers):
     records = {}
-    sources = [{"address": devices.modem.address.id, "group": scene_num}, *controllers]
+    sources = [{"address": _devices().modem.address.id, "group": scene_num}, *controllers]
     for source in sources:
         for link in _scene_links(links, controllers):
             responder = _device(link["address"])
@@ -269,7 +283,7 @@ def _validate_controllers(scene_num, controllers, previous, *, adopt=False):
     previous_pairs.update(
         (record["address"], record["group"])
         for record in previous.get("records", [])
-        if record["controller"] and Address(record["address"]) != devices.modem.address
+        if record["controller"] and Address(record["address"]) != _devices().modem.address
     )
     normalized = []
     for item in controllers:
@@ -284,7 +298,7 @@ def _validate_controllers(scene_num, controllers, previous, *, adopt=False):
                 "A controller button was selected more than once"
             )
         seen.add(pair)
-        if device == devices.modem or item["group"] not in controller_groups(device):
+        if device == _devices().modem or item["group"] not in controller_groups(device):
             raise SceneControllerError(
                 f"{device.address} cannot control group {item['group']}"
             )
@@ -307,7 +321,7 @@ def _validate_controllers(scene_num, controllers, previous, *, adopt=False):
         # Imports adopt the hand-made links that were found for these buttons.
         if pair not in previous_pairs and not adopt:
             if any(
-                rec.target != devices.modem.address
+                rec.target != _devices().modem.address
                 for rec in device.aldb.find(
                     group=item["group"], is_controller=True, in_use=True
                 )
@@ -315,11 +329,11 @@ def _validate_controllers(scene_num, controllers, previous, *, adopt=False):
                 raise SceneControllerError(
                     f"{device.address} group {item['group']} already controls other devices"
                 )
-            for address in devices:
-                if address == devices.modem.address:
+            for address in _devices():
+                if address == _devices().modem.address:
                     continue
                 if any(
-                    devices[address].aldb.find(
+                    _devices()[address].aldb.find(
                         target=device.address,
                         group=item["group"],
                         is_controller=False,
@@ -544,7 +558,7 @@ def _managed_pairs():
             (record["address"], record["group"])
             for record in scene["records"]
             if record["controller"]
-            and Address(record["address"]) != devices.modem.address
+            and Address(record["address"]) != _devices().modem.address
         )
     return pairs
 
@@ -558,12 +572,12 @@ def _scan_buttons():
             (Address(address).id, group), {"outputs": {}, "targets": set()}
         )
 
-    for address in devices:
-        device = devices[address]
-        if device == devices.modem or not device.aldb.is_loaded:
+    for address in _devices():
+        device = _devices()[address]
+        if device == _devices().modem or not device.aldb.is_loaded:
             continue
         for rec in device.aldb.find(in_use=True):
-            if rec.group == 0 or rec.target in (devices.modem.address, device.address):
+            if rec.group == 0 or rec.target in (_devices().modem.address, device.address):
                 continue
             if rec.is_controller:
                 button(device.address, rec.group)["targets"].add(rec.target.id)
@@ -573,7 +587,7 @@ def _scan_buttons():
                     (device.address.id, _responder_output(device, rec.data3)), set()
                 ).add((rec.data1, rec.data2))
     for (address, group), info in buttons.items():
-        device = devices[address]
+        device = _devices()[address]
         for output, level in _keypad_outputs(device, group).items():
             info["outputs"].setdefault(output, set()).add(level)
     return buttons
@@ -634,7 +648,7 @@ def _responder_output(device, data3):
 
 
 def _button_issues(address, group, info, *, conflicts=True):
-    device = devices[address]
+    device = _devices()[address]
     if device is None:
         return [f"{Address(address)} is not a known Insteon device"]
     issues = []
@@ -647,14 +661,14 @@ def _button_issues(address, group, info, *, conflicts=True):
         issues.append(f"Read the properties of {device.address}")
     responders = {output[0] for output in info["outputs"]}
     for target in sorted(info["targets"] - responders):
-        responder = devices[target]
+        responder = _devices()[target]
         # Links to unknown devices, such as a replaced modem, are left unchanged.
         if responder is not None and not responder.aldb.is_loaded:
             issues.append(f"Read the complete All-Link Database for {Address(target)}")
     for (target, data3), levels in sorted(info["outputs"].items()):
         if conflicts and len(levels) > 1:
             issues.append(f"{Address(target)} has conflicting links to this button")
-        if not valid_output(devices[target], data3):
+        if not valid_output(_devices()[target], data3):
             issues.append(f"{Address(target)} has no output {data3}")
     return issues
 
@@ -696,7 +710,7 @@ def _linked_scene(members, buttons):
     other responder must be set identically by every button.
     """
     owners = {address for address, _ in members}
-    responders = [pair for pair in members if _responds(devices[pair[0]])]
+    responders = [pair for pair in members if _responds(_devices()[pair[0]])]
     for responder in responders:
         for member in members:
             levels = buttons[member]["outputs"].get(responder, ())
@@ -749,14 +763,14 @@ def _linked_candidates(buttons):
             pair = parent[pair]
         return pair
 
-    known = {pair for pair in buttons if devices[pair[0]] is not None}
+    known = {pair for pair in buttons if _devices()[pair[0]] is not None}
     for pair in known:
         for output, levels in buttons[pair]["outputs"].items():
             # A keypad's own buttons are part of each of its scenes, not linked ones.
             if (
                 output in known
                 and output[0] != pair[0]
-                and _responds(devices[output[0]])
+                and _responds(_devices()[output[0]])
                 and any(data1 for data1, _ in levels)
             ):
                 parent[root(output)] = root(pair)
@@ -799,7 +813,7 @@ def find_device_scenes():
             candidates.append(_candidate([(address, group)], buttons, issues))
             continue
         outputs = set(info["outputs"])
-        if _responds(devices[address]):
+        if _responds(_devices()[address]):
             outputs.add((address, group))
         groups.setdefault(frozenset(outputs), []).append((address, group))
     for members in groups.values():

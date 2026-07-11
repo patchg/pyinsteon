@@ -15,10 +15,24 @@ from ..address import Address
 from ..constants import ResponseStatus
 from ..handlers.send_all_link_off import SendAllLinkOffCommandHandler
 from ..handlers.send_all_link_on import SendAllLinkOnCommandHandler
+from ..protocol.messages.outbound import DEVICE_MANAGER_CONTEXT
 from ..utils import multiple_status
 from .device_link_manager import LinkInfo
 from .scene_controller_manager import SceneControllerError
 from .scene_state_manager import SceneStateManager
+
+
+def _devices():
+    """Return the DeviceManager for the active modem context.
+
+    Falls back to this module's ``devices`` binding so single-modem use and
+    tests that patch ``devices`` keep working. Multi-modem callers wrap scene
+    operations in ``InsteonStack.modem_context()``.
+    """
+    ctx_mgr = DEVICE_MANAGER_CONTEXT.get()
+    if ctx_mgr is not None:
+        return ctx_mgr
+    return devices
 
 SCENE_FILE = "insteon_scenes.json"
 _LOGGER = logging.getLogger(__name__)
@@ -51,7 +65,7 @@ async def _get_scene_device_status(group: int):
     """Get the status of the devices in a scene."""
     scene = await async_get_scene(group)
     for addr in scene["devices"]:
-        device = devices[addr]
+        device = _devices()[addr]
         if device:
             await device.async_status()
 
@@ -106,12 +120,12 @@ async def async_get_scenes(work_dir=None):
     if work_dir:
         await async_load_scene_names(work_dir=work_dir)
         await controller_manager.async_load(work_dir)
-    for addr in devices:
-        device = devices[addr]
-        if device == devices.modem:
+    for addr in _devices():
+        device = _devices()[addr]
+        if device == _devices().modem:
             continue
         for rec in device.aldb.find(
-            target=devices.modem.address, is_controller=False, in_use=True
+            target=_devices().modem.address, is_controller=False, in_use=True
         ):
             if rec.group == 0:
                 continue
@@ -126,7 +140,7 @@ async def async_get_scenes(work_dir=None):
             if not scene["devices"].get(device.address):
                 scene["devices"][device.address] = []
             has_controller = False
-            for _ in devices.modem.aldb.find(
+            for _ in _devices().modem.aldb.find(
                 target=device.address, group=rec.group, is_controller=True, in_use=True
             ):
                 has_controller = True
@@ -155,12 +169,12 @@ async def async_get_scene(scene_num: int, work_dir: str = None):
     scene["name"] = _scene_names.get(scene_num, f"Insteon Scene {scene_num}")
     scene["group"] = scene_num
     scene["devices"] = {}
-    for addr in devices:
-        device = devices[addr]
-        if device == devices.modem:
+    for addr in _devices():
+        device = _devices()[addr]
+        if device == _devices().modem:
             continue
         for rec in device.aldb.find(
-            target=devices.modem.address,
+            target=_devices().modem.address,
             is_controller=False,
             in_use=True,
             group=scene_num,
@@ -170,7 +184,7 @@ async def async_get_scene(scene_num: int, work_dir: str = None):
             if not scene["devices"].get(device.address):
                 scene["devices"][device.address] = []
             has_controller = False
-            for _ in devices.modem.aldb.find(
+            for _ in _devices().modem.aldb.find(
                 target=device.address, group=rec.group, is_controller=True, in_use=True
             ):
                 has_controller = True
@@ -274,8 +288,8 @@ async def async_add_device_to_scene(
             }
         )
         return await async_add_or_update_scene(scene_num, links, work_dir=work_dir)
-    device = devices[address]
-    modem = devices.modem
+    device = _devices()[address]
+    modem = _devices().modem
     device.aldb.add(
         group=scene_num,
         target=modem.address,
@@ -317,8 +331,8 @@ async def async_remove_device_from_scene(
         ]
         return await async_add_or_update_scene(scene_num, links, work_dir=work_dir)
 
-    device = devices[address]
-    modem = devices.modem
+    device = _devices()[address]
+    modem = _devices().modem
     for rec in device.aldb.find(
         group=scene_num, target=modem.address, is_controller=False, in_use=True
     ):
@@ -416,11 +430,11 @@ async def _async_add_or_update_scene(
             if any(not 0 <= link[key] <= 255 for key in ("data1", "data2", "data3")):
                 raise SceneControllerError("Responder data must be between 0 and 255")
             if (
-                devices[link["address"]] is None
-                or devices[link["address"]] == devices.modem
+                _devices()[link["address"]] is None
+                or _devices()[link["address"]] == _devices().modem
             ):
                 raise SceneControllerError(f"Invalid scene responder {link['address']}")
-            responder = devices[link["address"]]
+            responder = _devices()[link["address"]]
             if not controller_manager.valid_output(responder, link["data3"]):
                 raise SceneControllerError(
                     f"Invalid responder output {link['data3']} for {responder.address}"
@@ -450,10 +464,10 @@ async def _async_add_or_update_scene(
 
     # Add the devices from device_info param
     for link in links:
-        device = devices[link["address"]]
+        device = _devices()[link["address"]]
         device.aldb.add(
             group=scene_num,
-            target=devices.modem.address,
+            target=_devices().modem.address,
             controller=False,
             data1=link["data1"],
             data2=link["data2"],
@@ -461,7 +475,7 @@ async def _async_add_or_update_scene(
         )
         if device not in updated_devices:
             updated_devices.append(device)
-        devices.modem.aldb.add(
+        _devices().modem.aldb.add(
             group=scene_num,
             target=device.address,
             controller=True,
@@ -518,25 +532,25 @@ def _remove_scene_links(scene_num: int, scene_data):
     if scene_data:
         curr_device_info = scene_data["devices"]
         for addr, info_list in curr_device_info.items():
-            device = devices[addr]
+            device = _devices()[addr]
             for info in info_list:
                 for rec in device.aldb.find(
                     is_controller=False,
                     group=scene_num,
-                    target=devices.modem.address,
+                    target=_devices().modem.address,
                     data3=info.data3,
                     in_use=True,
                 ):
                     device.aldb.remove(rec.mem_addr)
                     if device not in updated_devices:
                         updated_devices.append(device)
-                for modem_rec in devices.modem.aldb.find(
+                for modem_rec in _devices().modem.aldb.find(
                     is_controller=True,
                     target=device.address,
                     group=scene_num,
                     in_use=True,
                 ):
-                    devices.modem.aldb.remove(modem_rec.mem_addr)
+                    _devices().modem.aldb.remove(modem_rec.mem_addr)
     return updated_devices
 
 
@@ -547,7 +561,7 @@ async def _async_write_scene_link_changes(device_list):
         _, failed = await device.aldb.async_write()
         result = ResponseStatus.FAILURE if failed else ResponseStatus.SUCCESS
         results.append(result)
-    _, failed = await devices.modem.aldb.async_write()
+    _, failed = await _devices().modem.aldb.async_write()
     result = ResponseStatus.FAILURE if failed else ResponseStatus.SUCCESS
     results.append(result)
     return multiple_status(*results)
@@ -558,9 +572,9 @@ async def _find_next_scene():
     next_scene = 20
     scenes = await async_get_scenes()
     occupied = set(scenes) | controller_manager.scene_numbers()
-    if devices.modem:
+    if _devices().modem:
         occupied.update(
-            rec.group for _, rec in devices.modem.aldb.items() if rec.is_in_use
+            rec.group for _, rec in _devices().modem.aldb.items() if rec.is_in_use
         )
     while next_scene in occupied:
         next_scene += 1

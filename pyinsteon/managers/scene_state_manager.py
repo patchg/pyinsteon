@@ -5,6 +5,20 @@ from typing import Awaitable, Callable, Iterator, Optional
 
 from .. import devices
 from ..events import OFF_EVENT, OFF_FAST_EVENT, ON_EVENT, ON_FAST_EVENT
+from ..protocol.messages.outbound import DEVICE_MANAGER_CONTEXT
+
+
+def _devices():
+    """Return the DeviceManager for the active modem context.
+
+    Falls back to this module's ``devices`` binding so single-modem use and
+    tests that patch ``devices`` keep working. Multi-modem callers wrap scene
+    operations in ``InsteonStack.modem_context()``.
+    """
+    ctx_mgr = DEVICE_MANAGER_CONTEXT.get()
+    if ctx_mgr is not None:
+        return ctx_mgr
+    return devices
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -127,7 +141,7 @@ class InsteonScene:
         self._unbound_controllers = []
         device_state = None
         for controller in controllers:
-            device = devices[controller["address"]]
+            device = _devices()[controller["address"]]
             group = controller["group"]
             if device is None:
                 self._unbound_controllers.append(controller)
