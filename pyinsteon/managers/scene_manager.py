@@ -34,6 +34,7 @@ def _devices():
         return ctx_mgr
     return devices
 
+
 SCENE_FILE = "insteon_scenes.json"
 _LOGGER = logging.getLogger(__name__)
 ControllerAddress = Address
