@@ -30,6 +30,7 @@ def _devices():
         return ctx_mgr
     return devices
 
+
 SCENE_CONTROLLERS_FILE = "insteon_scene_controllers.json"
 # Lighting devices whose buttons respond to scenes (loads or keypad indicators).
 RESPONDING_CONTROLLER_CATEGORIES = {

@@ -20,6 +20,7 @@ def _devices():
         return ctx_mgr
     return devices
 
+
 _LOGGER = logging.getLogger(__name__)
 
 SCENE_ADDED = "added"
