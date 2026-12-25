@@ -1,0 +1,193 @@
+name: Upstream sync
+
+on:
+  schedule:
+    # Monday 14:00 UTC
+    - cron: "0 14 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out feat/multi-modem
+        uses: actions/checkout@v4
+        with:
+          ref: feat/multi-modem
+          fetch-depth: 0
+
+      - name: Configure git identity
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Fetch upstream tags
+        run: git fetch --tags https://github.com/pyinsteon/pyinsteon.git
+
+      - name: Select the latest stable semver tag
+        id: upstream
+        run: |
+          set -euo pipefail
+          tag="$(git tag --list | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1)"
+          if [ -z "${tag}" ]; then
+            echo "No stable semver tag matching ^[0-9]+.[0-9]+.[0-9]+$ was found." >&2
+            exit 1
+          fi
+          echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
+          echo "Latest stable upstream tag: ${tag}"
+
+      - name: Skip when feat/multi-modem already contains the tag
+        id: status
+        env:
+          UPSTREAM_TAG: ${{ steps.upstream.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if git merge-base --is-ancestor "${UPSTREAM_TAG}" feat/multi-modem; then
+            echo "feat/multi-modem is up to date with upstream ${UPSTREAM_TAG}"
+            echo "uptodate=true" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+          echo "feat/multi-modem does not contain upstream ${UPSTREAM_TAG}"
+          echo "uptodate=false" >> "${GITHUB_OUTPUT}"
+
+      - name: Rebase staging branch onto the upstream tag
+        id: rebase
+        if: steps.status.outputs.uptodate == 'false'
+        env:
+          UPSTREAM_TAG: ${{ steps.upstream.outputs.tag }}
+        run: |
+          set -euo pipefail
+          tag="${UPSTREAM_TAG}"
+          branch="sync/upstream-${tag}"
+          # Reset the staging branch from feat/multi-modem. Never push feat/multi-modem.
+          git checkout -B "${branch}" feat/multi-modem
+          set +e
+          git rebase "${tag}"
+          rebase_status=$?
+          set -e
+          if [ "${rebase_status}" -ne 0 ]; then
+            {
+              git diff --name-only --diff-filter=U
+              git ls-files -u | awk '{print $4}'
+            } | sed '/^$/d' | sort -u > conflicts.txt
+            git rebase --abort
+            echo "conflict=true" >> "${GITHUB_OUTPUT}"
+            echo "Rebase of ${branch} onto ${tag} conflicted. Aborted without pushing."
+            exit 0
+          fi
+          echo "conflict=false" >> "${GITHUB_OUTPUT}"
+          echo "Rebase of ${branch} onto ${tag} completed."
+
+      - name: Open or update the conflict issue
+        if: steps.status.outputs.uptodate == 'false' && steps.rebase.outputs.conflict == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPSTREAM_TAG: ${{ steps.upstream.outputs.tag }}
+        run: |
+          set -euo pipefail
+          tag="${UPSTREAM_TAG}"
+          title="Upstream sync conflict: pyinsteon ${tag}"
+          {
+            echo "Automatic rebase of \`feat/multi-modem\` onto upstream tag \`${tag}\` stopped with conflicts."
+            echo
+            echo "Upstream release: https://github.com/pyinsteon/pyinsteon/releases/tag/${tag}"
+            echo
+            echo "Conflicting files:"
+            echo
+            if [ -s conflicts.txt ]; then
+              sed 's/^/- `/' conflicts.txt | sed 's/$/`/'
+            else
+              echo "- (rebase failed before git listed conflicted paths)"
+            fi
+            echo
+            echo "The rebase was aborted. Resolve these files manually."
+            echo "This workflow does not push \`feat/multi-modem\` and does not create or push release tags."
+          } > issue-body.md
+          number="$(gh issue list --state open --limit 100 --json number,title \
+            --jq ".[] | select(.title == \"${title}\") | .number" | head -n 1)"
+          if [ -n "${number}" ]; then
+            gh issue edit "${number}" --body-file issue-body.md
+            echo "Updated issue #${number}"
+          else
+            gh issue create --title "${title}" --body-file issue-body.md
+          fi
+          exit 1
+
+      - name: Set up Python
+        if: steps.status.outputs.uptodate == 'false' && steps.rebase.outputs.conflict == 'false'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install dependencies and run pytest
+        id: pytest
+        if: steps.status.outputs.uptodate == 'false' && steps.rebase.outputs.conflict == 'false'
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt -r requirements_test.txt
+          set +e
+          set +o pipefail
+          python -m pytest -q --tb=line > pytest-output.txt 2>&1
+          code=$?
+          set -e
+          set -o pipefail
+          tail -n 40 pytest-output.txt
+          echo "exit_code=${code}" >> "${GITHUB_OUTPUT}"
+
+      - name: Push the staging branch and open or update the pull request
+        if: steps.status.outputs.uptodate == 'false' && steps.rebase.outputs.conflict == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPSTREAM_TAG: ${{ steps.upstream.outputs.tag }}
+          PYTEST_EXIT_CODE: ${{ steps.pytest.outputs.exit_code }}
+        run: |
+          set -euo pipefail
+          tag="${UPSTREAM_TAG}"
+          branch="sync/upstream-${tag}"
+          code="${PYTEST_EXIT_CODE}"
+          if [ "${code}" = "0" ]; then
+            result="PASSING"
+            title="Upstream sync: pyinsteon ${tag}"
+          else
+            result="FAILING"
+            title="Upstream sync: pyinsteon ${tag} (tests failing)"
+          fi
+          {
+            if [ "${result}" = "FAILING" ]; then
+              echo "## Tests are failing"
+              echo
+              echo "Pytest exit code ${code}. Do not merge until the failures are fixed."
+              echo
+            fi
+            echo "Upstream release: https://github.com/pyinsteon/pyinsteon/releases/tag/${tag}"
+            echo
+            echo "Staging branch \`${branch}\` rebases \`feat/multi-modem\` onto upstream \`${tag}\`."
+            echo "Merge this pull request to update \`feat/multi-modem\`."
+            echo
+            echo "This workflow pushes only \`${branch}\`. It does not push \`feat/multi-modem\` and it does not create or push release tags."
+            echo
+            echo "## Pytest: ${result}"
+            echo
+            echo "Exit code: \`${code}\`"
+            echo
+            echo '```'
+            tail -n 40 pytest-output.txt
+            echo '```'
+          } > pr-body.md
+          # Explicit refspec: never push HEAD's upstream, never push tags.
+          git push --force-with-lease origin "refs/heads/${branch}:refs/heads/${branch}"
+          number="$(gh pr list --base feat/multi-modem --head "${branch}" --state open \
+            --json number --jq '.[0].number')"
+          if [ -n "${number}" ] && [ "${number}" != "null" ]; then
+            gh pr edit "${number}" --title "${title}" --body-file pr-body.md
+            echo "Updated pull request #${number}"
+          else
+            gh pr create --base feat/multi-modem --head "${branch}" --title "${title}" --body-file pr-body.md
+          fi
+          exit "${code}"
